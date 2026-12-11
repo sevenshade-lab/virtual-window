@@ -186,6 +186,11 @@ internal static class TodoList
     public static string DataPath { get { return Path.Combine(BaseDir, "todo.json"); } }
     static string NudgePath { get { return Path.Combine(BaseDir, "hygiene", "nudge.json"); } }
 
+    // 待办清单停用了（用户 2026-11-23：「实际测试下来没啥用」「这个方式行不通」）：按钮、条带、自动扫对话都不再有。
+    // 想要回来：放一个空文件 %LOCALAPPDATA%/AgentHost/todo.on 再重开（脚本 agenthost-todo.cjs / agenthost-hygiene.cjs 认同一个文件）。
+    // 长对话提醒照旧（DSH 那种没钩子的还是靠下面定时跑的 scan 量长度）
+    public static bool Enabled = File.Exists(Path.Combine(BaseDir, "todo.on"));
+
     public static List<Item> Items = new List<Item>();
     public static bool Scanning;
     public static long LastScan;
@@ -196,6 +201,7 @@ internal static class TodoList
     {
         try
         {
+            if (!Enabled) { bool was = Items.Count > 0; Items = new List<Item>(); Archive = new List<ArchiveCand>(); return was; }
             if (!File.Exists(DataPath)) { bool had = Items.Count > 0; Items = new List<Item>(); return had; }
             DateTime m = File.GetLastWriteTimeUtc(DataPath);
             if (m == _mtime) return false;
@@ -441,16 +447,21 @@ internal sealed partial class HostForm
 
     void CreateTodoButton()
     {
-        _todo = MkBtn("待办", 470, 8, 64, 32);
-        _todo.Click += delegate { ShowTodo(); };
-        Controls.Add(_todo);
-        Tip(_todo, "各家对话里还没做完的事：对话归档了也不丢");
-        TodoList.Load();
-        // 工具条底下常驻的那一行（TodoStrip，本文件末尾）：排版在 LayoutToolbar 末尾，文件变了在心跳里跟
-        _todoStrip = new TodoStrip(this) { Font = Font, Visible = false };
-        Controls.Add(_todoStrip);
-        // 第一次显示时 WinForms 会把它挪到子控件表的最前面（顶层）：一开始就放那儿，显示前后顺序一样（LookTests 比控件清单）
-        Controls.SetChildIndex(_todoStrip, 0);
+        // 停用时（TodoList.Enabled，默认）不建按钮和条带：_todo / _todoStrip 留空，用到的地方都认空；
+        // 下面放脚本、定时跑 scan 照旧 —— 长对话提醒靠它（停用时脚本的 scan 只量 DSH 的长度，不再看对话登待办）
+        if (TodoList.Enabled)
+        {
+            _todo = MkBtn("待办", 470, 8, 64, 32);
+            _todo.Click += delegate { ShowTodo(); };
+            Controls.Add(_todo);
+            Tip(_todo, "各家对话里还没做完的事：对话归档了也不丢");
+            TodoList.Load();
+            // 工具条底下常驻的那一行（TodoStrip，本文件末尾）：排版在 LayoutToolbar 末尾，文件变了在心跳里跟
+            _todoStrip = new TodoStrip(this) { Font = Font, Visible = false };
+            Controls.Add(_todoStrip);
+            // 第一次显示时 WinForms 会把它挪到子控件表的最前面（顶层）：一开始就放那儿，显示前后顺序一样（LookTests 比控件清单）
+            Controls.SetChildIndex(_todoStrip, 0);
+        }
         // 钩子小程序和 OpenCode 插件 require 长对话脚本：开起来就放到 bin（不等第一次扫）
         Task.Run(delegate { TodoList.ExtractScripts(); });
         _todoTick = new Timer();
@@ -505,6 +516,7 @@ internal sealed partial class HostForm
 
     void ShowTodo()
     {
+        if (_todo == null) return;
         if (_todoPanel != null && !_todoPanel.IsDisposed) { _todoPanel.Close(); return; }
         _menuOpen = true;
         IntPtr giveBack = _lastFocused;
@@ -1012,7 +1024,7 @@ internal sealed partial class HostForm
 
     void LayoutTodoStrip()
     {
-        if (_todoStrip == null) return;
+        if (_todoStrip == null) { _todoStripH = 0; return; }
         bool show = !_full && TodoList.ForStrip().Count > 0;
         // 从哪儿起：_toolbarH 是按钮那一排的底；额度那一条（_quota）跟 _pill 一样高，比它低 4，条带又在最上层，
         // 贴着 _toolbarH 起就盖掉环底下那行「5h / 周」小字（用户 11-07 晚：「有点挡住上面的 usage 了」）——

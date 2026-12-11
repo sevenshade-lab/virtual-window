@@ -39,6 +39,7 @@ internal sealed partial class HostForm
         // 「＋ 新会话」不再放：用户 2026-10-27 说跟「Agent 列表」重复（列表里每家都有启动 / 新建 CLI）
         // 队列视图里不放「跳过」（显示成「下一个」）：用户 2026-10-24 说没啥用；Ctrl+Alt+0 照样能跳
         var rowList = new List<GlassButton> { _claim, _arrange, _view, _roster, _todo, _settings, _themeBtn };
+        rowList.RemoveAll(b => b == null);   // 「待办」停用时没有这个按钮（HostForm.Todo.cs）
         _launch.Visible = false;
         if (!_queueMode) rowList.Insert(2, _cycle);
         if (!_full) _cycle.Visible = !_queueMode;

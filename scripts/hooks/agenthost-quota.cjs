@@ -8,7 +8,8 @@
 //   Codex   —— ~/.codex/auth.json 的令牌问 chatgpt.com/backend-api/wham/usage；问不到就退回最近一份会话记录里的 rate_limits。
 //   Cursor  —— Cursor 的 state.vscdb 里的令牌问 cursor.com/api/usage-summary（本计费周期用了多少）。
 //   OpenCode Go —— Go 的 key 问 opencode.ai/zen/go/v1/usage（5 小时 / 每周 / 每月）。
-//   Antigravity —— 已打开的官方桌面端 RetrieveUserQuotaSummary（官方分组的周 / 5 小时额度）。
+//   Antigravity —— 官方命令行 `agy -p /usage`（本机直接回官方分组的周 / 5 小时额度，不发对话、不花额度）；
+//              没装 agy 再退回已打开的官方桌面端 RetrieveUserQuotaSummary。
 //   Grok Bot —— 跟 Cursor 同一个账号，问 Cursor 后台的 GetSandUsageStatus（每周）。
 //   Colab   —— WSL 里官方 colab usage 的剩余计算单元，挂在 Antigravity 那张卡上（一小时读一次）。
 //   DeepSeek —— 按量付费，没有限额，读余额：api.deepseek.com/user/balance（key 取 OpenCode 配置里那把，没有再用 DEEPSEEK_API_KEY）。
@@ -279,8 +280,53 @@ function antigravityWindows(body) {
   return windows;
 }
 
+// 2026-11-23：桌面端 2.34 起本地服务的 CSRF 令牌改从标准输入传（--read_host_bridge_token_from_stdin），
+//   命令行里没了，上面那条路走不通（面板从 11-22 起一直是旧数）。官方命令行 agy 的 /usage 在本机直接回同一份分组汇总：
+//   打印模式下当斜杠命令处理，num_turns=0、不花 token。数据在 command.data.groups[].buckets[]（下划线字段名），
+//   转成桌面端接口的样子交给 antigravityWindows，两条路出来的一样。
+function antigravityCliBody(out) {
+  let j;
+  try { j = JSON.parse(String(out || '').trim()); } catch { throw new Error('agy /usage 回的不是 JSON'); }
+  const d = j && j.command && j.command.name === 'usage' && j.command.data;
+  if (!d || !Array.isArray(d.groups)) throw new Error('agy /usage 没回额度分组');
+  return { response: { groups: d.groups.map(g => ({
+    displayName: g && g.name,
+    buckets: (g && Array.isArray(g.buckets) ? g.buckets : []).map(b => ({
+      bucketId: b && b.id, window: b && b.window, displayName: b && b.name,
+      remainingFraction: b && b.remaining_fraction, resetTime: b && b.reset_time,
+    })),
+  })) } };
+}
+
+function antigravityCli() {
+  const agy = path.join(process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local'), 'agy', 'bin', 'agy.exe');
+  if (!fs.existsSync(agy)) return null;
+  const { spawnSync } = require('child_process');
+  // 在临时目录里跑：别让它把哪个工作区当项目；不经 shell，/usage 不会被 Git Bash 改写成路径
+  // 2026-12-03：别让 agy 起后台更新器。它会起 `agy --bg-updater`，后者再起 `agy --version` 时不隐藏窗口，
+  // Win11 就交给 Windows Terminal 弹出来 —— 每次查额度弹一个终端（用户「一直弹窗powershell」）。
+  // agy 只在 last_check.timestamp 是几分钟内的时候跳过更新检查，所以跑之前把它摸成现在。
+  // 实测：摸成现在 → 不起更新器；两小时前 / 2099 年 → 照起。环境变量 AGY_CLI_DISABLE_AUTO_UPDATE=1 不管用。
+  // 代价：agy 只在用户自己用、而且离上次查额度隔得够久时才自动更新。
+  try {
+    const dir = path.join(HOME, '.gemini', 'antigravity-cli');
+    if (fs.existsSync(dir)) {
+      const ts = path.join(dir, 'last_check.timestamp');
+      fs.closeSync(fs.openSync(ts, 'a'));
+      const now = new Date(); fs.utimesSync(ts, now, now);
+    }
+  } catch { /* 摸不到就照旧跑，最多弹一次窗 */ }
+  const r = spawnSync(agy, ['-p', '/usage', '--output-format', 'json', '--print-timeout', '45s'],
+    { cwd: os.tmpdir(), encoding: 'utf8', windowsHide: true, timeout: 60000 });
+  if (r.error) throw new Error('agy 没跑起来：' + r.error.message);
+  return antigravityWindows(antigravityCliBody(r.stdout));
+}
+
 async function antigravity() {
-  const endpoint = antigravityEndpoint();
+  let cliErr;
+  try { const w = antigravityCli(); if (w) return { plan: '', windows: w }; } catch (e) { cliErr = e; }
+  let endpoint;
+  try { endpoint = antigravityEndpoint(); } catch (e) { throw cliErr ? new Error('Antigravity 命令行读不到（' + cliErr.message + '），桌面端也读不到') : e; }
   const base = 'http://127.0.0.1:' + endpoint.port + '/exa.language_server_pb.LanguageServerService/';
   const opts = { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-codeium-csrf-token': endpoint.csrf } };
   const r = await getJson(base + 'RetrieveUserQuotaSummary', { ...opts, body: JSON.stringify({ forceRefresh: true }) });
@@ -419,7 +465,7 @@ async function main() {
     const r = raw[a.id];
     let o;
     if (!READERS[a.id]) o = Object.assign(base, { manual: true, plan: a.plan || '', windows: (a.windows || []).map(w => Object.assign({}, w)) });
-    else if (!r.error) o = Object.assign(base, r, { ok: true, at: Date.now(), plan: a.plan || r.plan });
+    else if (!r.error) o = Object.assign(base, r, { ok: true, at: Date.now(), plan: a.plan || r.plan || (prevById[a.id] && prevById[a.id].plan) || '' });
     else {
       // 读失败时留着上一次的数，标上是什么时候的
       const old = prevById[a.id];
@@ -443,4 +489,4 @@ async function main() {
 }
 
 if (require.main === module) main().catch(e => { console.error(e && e.stack || e); process.exit(1); });
-module.exports = { antigravity, antigravityWindows, parseColab };
+module.exports = { antigravity, antigravityWindows, antigravityCliBody, parseColab };

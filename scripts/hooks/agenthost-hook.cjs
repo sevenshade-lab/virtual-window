@@ -187,8 +187,8 @@ try { notes = require('./agenthost-notes.cjs'); } catch {}
 // 真正挂着等、等到了叫醒它的是另一条 Stop 钩子（asyncRewake，只有 Claude 有）。没有这个脚本就当没这回事
 let wake = null;
 try { wake = require('./agenthost-wake.cjs'); } catch {}
-// 长对话提醒（agenthost-hygiene.cjs）：一轮开头 / 结尾量一下上下文多长，过线（默认 25 万）就在送得进话的那个事件上
-// 提醒它「做完手头的事；有后续先登进待办、再交接」。没有这个脚本就当没这回事
+// 长对话提醒（agenthost-hygiene.cjs）：一轮开头 / 结尾量一下上下文多长，过提醒线（默认 25 万）、交接线（默认 40 万）就在
+// 送得进话的那个事件上提醒它（提醒线：别再开新的大活；交接线：做完手头的事，有后续就交接）。没有这个脚本就当没这回事
 let hygiene = null;
 try { hygiene = require('./agenthost-hygiene.cjs'); } catch {}
 // 在哪个事件上量（一轮开头、结尾；Cursor 的 afterAgentResponse 带着这一轮的用量）

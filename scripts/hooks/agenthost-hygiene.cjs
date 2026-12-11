@@ -1,5 +1,5 @@
-// 长对话提醒：量每家当前对话的上下文有多长，过线（默认 25 万）就由虚拟窗口统一提醒它
-// 「先把手头这件事做完；有后续，登进待办、交接到新对话」。
+// 长对话提醒：量每家当前对话的上下文有多长，由虚拟窗口统一提醒它。两道线（见下）：过提醒线说「别再开新的大活」，
+// 过交接线说「先把手头这件事做完；有后续，交接到新对话」。
 // 用户 2026-11-07 定的线和做法；算法从共用工具 session-hygiene 的 long_session_hook.py 移植过来。
 //
 // 钩子小程序（agenthost-hook.cjs）和 OpenCode 插件 require 它；没有钩子的家（DSH）由宿主定时跑 `scan` 代算。
@@ -15,9 +15,15 @@
 //   dsh          ~/.dsh/sessions/<目录>/<会话>/session.v4.jsonl.zstd 里最近一条 assistant/message 的 usage.inputTokens
 //   grokbot      模型在云端，本机没有记录：量不了
 //
-// 记在 %LOCALAPPDATA%\AgentHost\hygiene\<kind>-<会话>.json：{ kind, sessionId, tokens, approx, at, warned, title?, cwd? }
-// warned = 上一次提醒时的长度：过线提一次，之后每再涨 STEP 提一次。
-// 关掉：放一个 hygiene\off；只关某一家：hygiene\<kind>.off。阈值：环境变量 LONG_SESSION_TOKENS 或 hygiene\limit.txt。
+// 两道线（用户 2026-11-23 定，依据是拿他自己的对话记录量的：10–40 万纠正率测不出差别，40 万以上偏多，
+// 花销一路涨；依据是一次本机实测）：
+//   提醒线（默认 25 万）：只提一次「别再开新的大活，做到段落就收尾」，不要求交接
+//   交接线（默认 40 万）：要求做完手头这步就交接 / 收尾；之后每再涨 STEP 再提一次
+//
+// 记在 %LOCALAPPDATA%\AgentHost\hygiene\<kind>-<会话>.json：{ kind, sessionId, tokens, approx, at, warned, warnedLevel, title?, cwd? }
+// warned = 上一次提醒时的长度；warnedLevel = 提到第几道线了（1 提醒线、2 交接线；老记录没有这个字段，按 warned 推）。
+// 关掉：放一个 hygiene\off；只关某一家：hygiene\<kind>.off。
+// 阈值：提醒线 = 环境变量 LONG_SESSION_TOKENS 或 hygiene\limit.txt；交接线 = LONG_SESSION_HARD_TOKENS 或 hygiene\hard.txt。
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
@@ -39,25 +45,50 @@ function limit() {
   return f > 0 ? f : 250000;
 }
 
-// 试验：hygiene\trial.txt 第一行 limit=<数>，下面每行一个范围（文件夹前缀、<家>:<会话>）。落在范围里的对话按这条低线算，
-// 别的对话照常 —— 拿真的各家 agent 在测试文件夹里试「提醒送不送得到」，又不打扰用户正在用的对话
+// 交接线：比提醒线低就按提醒线算（等于退回一道线）
+function hardLimit() {
+  const env = Number(process.env.LONG_SESSION_HARD_TOKENS);
+  const f = Number(readText(path.join(DIR, 'hard.txt')).trim());
+  const h = env > 0 ? env : (f > 0 ? f : 400000);
+  return Math.max(h, limit());
+}
+
+// 试验：hygiene\trial.txt 第一行 limit=<数>（可再跟 hard=<数>，不写按 1.6 倍），下面每行一个范围（文件夹前缀、<家>:<会话>）。
+// 落在范围里的对话按这两条低线算，别的对话照常 —— 拿真的各家 agent 在测试文件夹里试「提醒送不送得到」，又不打扰用户正在用的对话
 function trial() {
   const t = readText(path.join(DIR, 'trial.txt'));
   if (!t) return null;
   const lines = t.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
-  const m = /^limit\s*=\s*(\d+)/.exec(lines[0] || '');
+  const m = /^limit\s*=\s*(\d+)(?:[\s,;]+hard\s*=\s*(\d+))?/.exec(lines[0] || '');
   if (!m) return null;
-  return { limit: Number(m[1]), scopes: lines.slice(1).map(x => x.toLowerCase().replace(/\\/g, '/')) };
+  const lim = Number(m[1]);
+  const hard = m[2] ? Number(m[2]) : Math.round(lim * 1.6);
+  return { limit: lim, hard: Math.max(hard, lim), scopes: lines.slice(1).map(x => x.toLowerCase().replace(/\\/g, '/')) };
+}
+
+function trialFor(rec) {
+  const t = trial();
+  if (!t || !rec) return null;
+  const cwd = String(rec.cwd || '').toLowerCase().replace(/\\/g, '/');
+  const key = (rec.kind + ':' + rec.sessionId).toLowerCase();
+  return t.scopes.some(s => s === key || (cwd && s.length > 3 && cwd.startsWith(s))) ? t : null;
 }
 
 function limitFor(rec) {
-  const t = trial();
-  if (t && rec) {
-    const cwd = String(rec.cwd || '').toLowerCase().replace(/\\/g, '/');
-    const key = (rec.kind + ':' + rec.sessionId).toLowerCase();
-    if (t.scopes.some(s => s === key || (cwd && s.length > 3 && cwd.startsWith(s)))) return t.limit;
-  }
-  return limit();
+  const t = trialFor(rec);
+  return t ? t.limit : limit();
+}
+
+function hardFor(rec) {
+  const t = trialFor(rec);
+  return t ? t.hard : hardLimit();
+}
+
+// 这个对话已经提到第几道线了（0 没提过、1 提醒线、2 交接线）；两道线之前的老记录按 warned 那时的长度推
+function levelDone(rec) {
+  if (rec.warnedLevel != null) return rec.warnedLevel;
+  if (!rec.warned) return 0;
+  return rec.warned >= hardFor(rec) ? 2 : 1;
 }
 
 function off(kind) {
@@ -258,25 +289,35 @@ function record(kind, sessionId, m, extra) {
   const prev = load(kind, sessionId) || {};
   const rec = Object.assign({}, prev, extra || {}, { kind, sessionId, tokens: m.tokens, approx: !!m.approx, at: Date.now() });
   if (!rec.warned) rec.warned = 0;
-  // 长度掉回线下（压缩过上下文）：下次过线再提
-  if (rec.tokens < limitFor(rec)) rec.warned = 0;
+  // 长度掉回提醒线下（压缩过上下文）：下次过线从头提
+  if (rec.tokens < limitFor(rec)) { rec.warned = 0; rec.warnedLevel = 0; }
+  // 掉回交接线下、还在提醒线上：再过交接线时再提交接
+  else if (rec.tokens < hardFor(rec) && levelDone(rec) >= 2) rec.warnedLevel = 1;
   save(rec);
   return rec;
 }
 
-// 该不该提醒：过线、而且上次提醒之后又涨了 STEP（或从没提过）
+// 该不该提醒：过了还没提过的那道线；过了交接线以后，上次提醒之后又涨了 STEP 再提。两道线之间只提一次
 function due(rec) {
   if (!rec || !rec.tokens || off(rec.kind)) return false;
-  const L = limitFor(rec);
-  if (rec.tokens < L) return false;
-  return !rec.warned || rec.tokens >= rec.warned + STEP;
+  if (rec.tokens < limitFor(rec)) return false;
+  const lvl = rec.tokens >= hardFor(rec) ? 2 : 1;
+  if (levelDone(rec) < lvl) return true;
+  return lvl === 2 && rec.tokens >= (rec.warned || 0) + STEP;
 }
 
 function markWarned(rec) {
   const cur = load(rec.kind, rec.sessionId) || rec;
   cur.warned = rec.tokens;
+  cur.warnedLevel = rec.tokens >= hardFor(rec) ? 2 : 1;
   cur.warnedAt = Date.now();
   save(cur);
+}
+
+// 待办清单停用了（用户 2026-11-23：「这个方式行不通」）：提醒里不再让各家往待办里登。
+// 放一个 todo.on（跟宿主、agenthost-todo.cjs 认的是同一个文件）才带回那一句
+function todoOn() {
+  try { return fs.existsSync(path.join(BASE, 'todo.on')); } catch { return false; }
 }
 
 function todoCmd(kind, sessionId) {
@@ -290,11 +331,21 @@ const TAILS = {
 
 function reminder(rec) {
   const n = Math.round(rec.tokens / 1000);
-  const L = Math.round(limitFor(rec) / 1000);
-  return '【长对话提醒·虚拟窗口】本对话上下文' + (rec.approx ? '约' : '已约') + ' ' + n + 'k tokens，超过用户定的 ' + L + 'k 线'
-    + '（长对话占内存、也更容易出错）。先把用户这条消息交代的事照常做完，不要因此打断或拒绝；做完后：'
-    + '如果还有没做完的后续，先把剩下的事登进虚拟窗口的待办清单（用户靠它记着哪些事没做完，对话归档了也不丢）：'
-    + todoCmd(rec.kind, rec.sessionId) + '；再把剩下的计划（文件、进度、完成标准）交给一个新对话接着做'
+  const S = Math.round(limitFor(rec) / 1000);
+  const H = Math.round(hardFor(rec) / 1000);
+  const head = '【长对话提醒·虚拟窗口】本对话上下文' + (rec.approx ? '约' : '已约') + ' ' + n + 'k tokens，';
+  if (rec.tokens < hardFor(rec)) {
+    return head + '过了用户定的 ' + S + 'k 提醒线（' + H + 'k 才是交接线）。用户这条消息交代的事照常做，现在不用交接；'
+      + '只是别在这个对话里再开新的大活，手头的事做到一个自然的段落就收尾。'
+      + '做完了、没有后续的话，收尾时用一句话告诉用户「这个对话可以归档了」；还有后续的，到 ' + H + 'k 会再提醒交接。'
+      + '只在这一轮提一次，不要反复提。';
+  }
+  return head + '超过用户定的 ' + H + 'k 交接线'
+    + '（再往后更贵，也更容易出错）。先把用户这条消息交代的事照常做完，不要因此打断或拒绝；做完后：'
+    + (todoOn()
+      ? '如果还有没做完的后续，先把剩下的事登进虚拟窗口的待办清单（用户靠它记着哪些事没做完，对话归档了也不丢）：'
+        + todoCmd(rec.kind, rec.sessionId) + '；再把剩下的计划（文件、进度、完成标准）交给一个新对话接着做'
+      : '如果还有没做完的后续，把剩下的计划（文件、进度、完成标准）交给一个新对话接着做')
     + '（用自己的新建对话 / 交接办法，或写进交接单后告诉用户开新对话）。'
     + '如果没有后续，在收尾时用一句话告诉用户「这个对话可以归档了」。' + (TAILS[rec.kind] || '')
     + '只在这一轮做一次，不要反复提。';
@@ -317,7 +368,8 @@ function checkTokens(kind, sessionId, tokens, extra) {
   return reminder(rec);
 }
 
-// 没有钩子的家（DSH）：宿主定时跑。两天内动过的会话量一遍；过线的写进 hygiene\nudge.json 给宿主在状态行提一句
+// 没有钩子的家（DSH）：宿主定时跑。两天内动过的会话量一遍；过了交接线的写进 hygiene\nudge.json 给宿主在状态行提一句
+// （宿主那句是「该交接到新对话了」，所以只按交接线报；提醒线那句是说给模型听的，DSH 送不进话，就不报）
 function scan() {
   const out = [];
   const root = dshRoot();
@@ -334,19 +386,19 @@ function scan() {
       if (st.mtimeMs < since) continue;
       const sid = s.replace(/^session-/, '');
       const prev = load('dsh', sid);
-      if (prev && prev.mtime === st.mtimeMs) { if (prev.tokens >= limit()) out.push(prev); continue; }
+      if (prev && prev.mtime === st.mtimeMs) { if (prev.tokens >= hardFor(prev)) out.push(prev); continue; }
       const info = dshInfo(f);
       if (!info) continue;
       const rec = record('dsh', sid, { tokens: info.tokens, approx: false },
         { title: info.title, cwd: info.cwd, reply: info.reply, mtime: st.mtimeMs, file: f });
-      if (rec && rec.tokens >= limit()) out.push(rec);
+      if (rec && rec.tokens >= hardFor(rec)) out.push(rec);
     }
   }
   // 给宿主：该提醒用户的（还没提过、或又涨了一截的）
   const nudge = out.filter(due).map(r => ({ kind: r.kind, sessionId: r.sessionId, tokens: r.tokens, title: r.title || '' }));
   try {
     fs.mkdirSync(DIR, { recursive: true });
-    fs.writeFileSync(path.join(DIR, 'nudge.json'), JSON.stringify({ at: Date.now(), limit: limit(), items: nudge }));
+    fs.writeFileSync(path.join(DIR, 'nudge.json'), JSON.stringify({ at: Date.now(), limit: limit(), hard: hardLimit(), items: nudge }));
   } catch {}
   return nudge;
 }
@@ -369,7 +421,7 @@ function sweep() {
   } catch {}
 }
 
-module.exports = { limit, off, measure, record, due, markWarned, check, checkTokens, reminder, scan, nudged, load, sweep, dshInfo, fromAntigravity, fromJsonl, DIR };
+module.exports = { limit, hardLimit, limitFor, hardFor, off, measure, record, due, markWarned, check, checkTokens, reminder, scan, nudged, load, sweep, dshInfo, fromAntigravity, fromJsonl, DIR };
 
 if (require.main === module) {
   const a = process.argv.slice(2);
@@ -384,7 +436,9 @@ if (require.main === module) {
     out(JSON.stringify(scan()));
   } else if (a[0] === 'nudged') {
     nudged(a[1], a[2]);
+  } else if (a[0] === 'lines') {
+    out(JSON.stringify({ limit: limit(), hard: hardLimit() }));
   } else {
-    out('用法: node agenthost-hygiene.cjs measure <kind> <记录文件|会话号> | scan | nudged <kind> <会话号>');
+    out('用法: node agenthost-hygiene.cjs measure <kind> <记录文件|会话号> | scan | nudged <kind> <会话号> | lines');
   }
 }

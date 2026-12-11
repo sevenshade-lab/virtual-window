@@ -51,6 +51,10 @@ const crypto = require('node:crypto');
 
 const BASE = process.env.AGENTHOST_DATA || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'AgentHost');
 const FILE = path.join(BASE, 'todo.json');
+// 停用了（用户 2026-11-23：「每日待办功能实际测试下来没啥用」「这个方式行不通」）：add 不登、scan 不再看对话。
+// 放一个空文件 todo.on（宿主认的是同一个）才恢复；其余命令（list / done / del…）照旧能用，好翻旧数据
+const ON = () => { try { return fs.existsSync(path.join(BASE, 'todo.on')); } catch { return false; } };
+const OFF_NOTE = '虚拟窗口的待办清单已停用（用户 2026-11-23 定），这条没有登，也不用再登。剩下的事写进交接单，或者收尾时直接告诉用户。';
 const LOCK = FILE + '.lock';
 const SESS = path.join(BASE, 'sessions');
 const HOME = os.homedir();
@@ -1251,7 +1255,14 @@ if (require.main === module) {
   const out = s => process.stdout.write(s + '\n');
   (async () => {
     try {
-      if (cmd === 'add') {
+      if (cmd === 'add' && !ON()) {
+        out(OFF_NOTE);
+      } else if (cmd === 'scan' && !ON()) {
+        // 只留长对话那一半：DSH 没有钩子，长度靠这里定时量（写 hygiene/nudge.json 给宿主提一句）
+        const report = { off: true };
+        if (hygiene) { try { report.long = hygiene.scan(); } catch {} }
+        out(JSON.stringify(report));
+      } else if (cmd === 'add') {
         const it = add({ kind: o.kind, session: o.session, title: o.title, cwd: o.cwd, project: o.project }, o._.join(' ') || (o.file ? fs.readFileSync(o.file, 'utf8') : ''));
         out('已登进待办 ' + it.id + (it.project ? '〔' + it.project + '〕' : '') + '：' + it.text);
       } else if (cmd === 'project' && o.auto) {

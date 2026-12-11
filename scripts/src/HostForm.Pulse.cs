@@ -164,6 +164,7 @@ internal sealed partial class HostForm
 
     void Pulse()
     {
+        GuardHostEnabled();   // 拖格子时也照看：被禁用了拖动本身也收不到鼠标
         if (_dragSlot != null) return;
         SyncHotkeys();
         BlankWatch();

@@ -22,6 +22,7 @@ internal sealed partial class HostForm
             || (m.Msg == Native.WM_PARENTNOTIFY && ((int)m.WParam & 0xFFFF) == Native.WM_LBUTTONDOWN);
         // Diagnostics only: retain the original dispatch order and never change focus here.
         if (trace) Log.W("CLICKTRACE before msg=" + m.Msg.ToString("X") + FocusTraceState());
+        if (m.Msg == 0x000A /* WM_ENABLE */) OnHostEnableMessage(m.WParam != IntPtr.Zero);
         try { DispatchHostMessage(ref m); }
         finally
         {

@@ -41,7 +41,7 @@ function notes() {
   return notesMod
 }
 
-// 长对话提醒（agenthost-hygiene.cjs，同一个目录）：会话上下文过线（默认 25 万），趁用户发话附一段提醒，跟留言同一种附法
+// 长对话提醒（agenthost-hygiene.cjs，同一个目录）：会话上下文过提醒线 / 交接线（默认 25 万 / 40 万），趁用户发话附一段提醒，跟留言同一种附法
 const HYGIENE_CJS = path.join(path.dirname(NOTES_CJS), "agenthost-hygiene.cjs")
 let hygieneMod
 function hygiene() {

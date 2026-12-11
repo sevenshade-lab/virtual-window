@@ -40,6 +40,13 @@ internal sealed class QuotaAccount
     public bool Shown { get { return !Hidden && !Inactive; } }
     public long At;
     public int RenewDay;
+
+    // 用户 2026-11-23：「卡住了也不提醒一下」—— 读失败时脚本留着上次的数，以前圆环照样绿着、看不出是旧的。
+    //   读不到超过一小时就算旧数：环变灰、面板标「旧数」、顶栏那一行提醒（一天一次）。
+    public const long StaleMs = 3600000;
+    public bool Stale { get { return !Ok && !Manual && At > 0 && Quota.NowMs - At > StaleMs; } }
+    // 这个窗口的重置时间已经过了：上面的「用了多少」作废（多半已经满回来了，但没读到不说死）
+    public static bool Lapsed(QuotaWindow w) { return w.ResetsAt > 0 && w.ResetsAt <= Quota.NowMs; }
     // 按量付费的（DeepSeek）没有限额，只有余额；-1 = 不是这种
     public double Balance = -1, Granted, ToppedUp;
     public string BalanceCurrency;
@@ -74,7 +81,7 @@ internal sealed class QuotaAccount
             bool grouped = false;
             foreach (QuotaWindow w in Windows)
             {
-                if (w.Minor || w.Used < 0) continue;
+                if (w.Minor || w.Used < 0 || Lapsed(w)) continue;
                 string pool = !string.IsNullOrEmpty(w.Group) ? w.Group : IsPool(w) ? w.Label : null;
                 if (pool != null)
                 {
@@ -103,7 +110,7 @@ internal sealed class QuotaAccount
     {
         if (w.Period != "weekly" && w.Period != "monthly")
             switch (w.Label) { case "每周": case "每月": case "本月": case "本月 Auto": case "本月指定模型": break; default: return false; }
-        if (w.Minor || w.Used < 0 || w.Used >= 95 || w.ResetsAt <= 0) return false;
+        if (w.Minor || w.Used < 0 || w.Used >= 95 || w.ResetsAt <= 0 || Lapsed(w)) return false;
         double hours = (w.ResetsAt - Quota.NowMs) / 3600000.0;
         return hours > 0 && hours <= 48 && w.Left >= 25;
     }
@@ -132,6 +139,37 @@ internal static class Quota
     public static long Updated;
     public static bool Running;
     static DateTime _stamp;
+    public static string AlertsPath { get { return Path.Combine(BaseDir, "quota-alerts.json"); } }
+
+    // 该提醒的旧数：显示着的、读不到超过一小时、24 小时内没提醒过的。顺手记下这次提醒了谁；读回来的那家清掉记录
+    public static List<QuotaAccount> DueStaleAlerts()
+    {
+        JsonObject seen = null;
+        try { if (File.Exists(AlertsPath)) seen = JsonNode.Parse(File.ReadAllText(AlertsPath, Encoding.UTF8)) as JsonObject; } catch { }
+        if (seen == null) seen = new JsonObject();
+        bool dirty = false;
+        var due = new List<QuotaAccount>();
+        foreach (QuotaAccount a in Accounts)
+        {
+            if (string.IsNullOrEmpty(a.Id)) continue;
+            if (a.Ok) { if (seen.Remove(a.Id)) dirty = true; continue; }
+            if (!a.Shown || !a.Stale) continue;
+            JsonNode last = seen[a.Id];
+            long lastMs = last != null && last.GetValueKind() == JsonValueKind.Number ? last.GetValue<long>() : 0;
+            if (NowMs - lastMs < 24 * 3600000L) continue;
+            due.Add(a);
+            seen[a.Id] = NowMs;
+            dirty = true;
+        }
+        if (dirty)
+        {
+            Directory.CreateDirectory(BaseDir);
+            string tmp = AlertsPath + ".tmp";
+            File.WriteAllText(tmp, seen.ToJsonString(), new UTF8Encoding(false));
+            File.Move(tmp, AlertsPath, true);
+        }
+        return due;
+    }
 
     // 读 quota.json（文件没变就不重读）。返回有没有换新的
     public static bool Load()
@@ -403,6 +441,7 @@ internal sealed class QuotaStrip : Control
         foreach (QuotaWindow w in a.Windows.Exists(delegate(QuotaWindow x) { return !string.IsNullOrEmpty(x.Group); }) ? a.Windows : Rings(a))
         {
             if (w.Used < 0) continue;
+            if (QuotaAccount.Lapsed(w)) { parts.Add(w.DisplayLabel + " " + L.T("已过重置时间，数作废")); continue; }
             string s = w.DisplayLabel + " " + (w.Used >= 98 ? L.T("用完") : L.F("剩 {0}%", (int)Math.Round(w.Left)));
             if (w.ResetsAt > 0 && (w.Used >= 98 || w == a.Head)) s += L.F("（{0} 重置）", Quota.At(w.ResetsAt));
             parts.Add(s);
@@ -411,7 +450,8 @@ internal sealed class QuotaStrip : Control
         if (a.ColabUnits >= 0) parts.Add(L.F("Colab 剩 {0} 单元", Units(a.ColabUnits)));
         string line = a.Name + "  " + (parts.Count > 0 ? string.Join(" · ", parts)
                     : !string.IsNullOrEmpty(a.Error) ? L.F("这次没读到：{0}", a.Error) : L.T("读不到，点开去官网看"));
-        if (a.Hurry) line += L.T("  ← 快清零，赶紧用");
+        if (a.Stale) line += L.F("  ← {0} 的旧数，读不到：{1}", Quota.At(a.At), a.Error);
+        else if (a.Hurry) line += L.T("  ← 快清零，赶紧用");
         return line;
     }
 
@@ -595,9 +635,12 @@ internal sealed class QuotaStrip : Control
         bool full = w.Used >= 98;
         Color tone = ToneOf(a, w);
         float sw = D(2) + 0.5f;
-        Arc(g, new RectangleF(r.X + sw / 2, r.Y + sw / 2, r.Width - sw, r.Height - sw), sw, full ? 0 : w.Left, tone);
-        string v = full ? "0" : ((int)Math.Round(w.Left)).ToString();
-        Theme.Text(g, v, Num, tone == Quota.Spent || tone == Quota.Hurry ? tone : Theme.Ink, new RectangleF(r.X - D(2), r.Y, r.Width + D(4), r.Height), StringAlignment.Center);
+        // 旧数：环和字都灰；过了重置时间的：空环一道「—」
+        bool lapsed = QuotaAccount.Lapsed(w);
+        if (a.Stale || lapsed) tone = Theme.Dim;
+        Arc(g, new RectangleF(r.X + sw / 2, r.Y + sw / 2, r.Width - sw, r.Height - sw), sw, lapsed || full ? 0 : w.Left, tone);
+        string v = lapsed ? "—" : full ? "0" : ((int)Math.Round(w.Left)).ToString();
+        Theme.Text(g, v, Num, tone == Quota.Spent || tone == Quota.Hurry || tone == Theme.Dim ? tone : Theme.Ink, new RectangleF(r.X - D(2), r.Y, r.Width + D(4), r.Height), StringAlignment.Center);
     }
 }
 
@@ -629,11 +672,29 @@ internal sealed partial class HostForm
     {
         Quota.Refresh(this, delegate
         {
+            WarnStaleQuota();
             SyncQuotaTip();
             Relayout(false);
             if (_quota != null) _quota.Invalidate();
             if (_quotaPanel != null && !_quotaPanel.IsDisposed) _quotaPanel.Reflow();
         });
+    }
+
+    // 读不到超过一小时的那几家：借顶栏状态那一行提醒一次，点了打开额度面板。
+    //   每家一天最多提醒一次（记在 quota-alerts.json，重开宿主不重复提醒）；读回来了就清掉，下次再卡马上提醒
+    void WarnStaleQuota()
+    {
+        try
+        {
+            List<QuotaAccount> due = Quota.DueStaleAlerts();
+            if (due.Count == 0) return;
+            string msg;
+            if (due.Count == 1) msg = L.F("{0} 额度从 {1} 起没读到，面板上是旧数：{2} · 点这里看", due[0].Name, Quota.At(due[0].At), due[0].Error);
+            else msg = L.F("{0} 家额度没读到，面板上是旧数（{1}）· 点这里看", due.Count, string.Join(L.Sep, due.ConvertAll(delegate(QuotaAccount a) { return a.Name; })));
+            Log.W("quota: 提醒旧数 " + string.Join(",", due.ConvertAll(delegate(QuotaAccount a) { return a.Id; })));
+            ToastAct(msg, ShowQuota, 60);
+        }
+        catch (Exception ex) { Log.W("quota: 旧数提醒出错 " + ex.Message); }
     }
 
     // 面板里藏掉一家后：顶栏那一条和悬停提示马上跟上
@@ -732,7 +793,7 @@ internal sealed partial class HostForm
         }
 
         // 顺序：该赶紧花的在前，然后还有的，用完的，最后读不到数的
-        static int Rank(QuotaAccount a) { return a.Head == null && a.Balance < 0 ? 3 : a.Hurry ? 0 : a.Exhausted ? 2 : 1; }
+        static int Rank(QuotaAccount a) { return a.Stale || a.Head == null && a.Balance < 0 ? 3 : a.Hurry ? 0 : a.Exhausted ? 2 : 1; }
 
         public void Reflow()
         {
@@ -926,11 +987,12 @@ internal sealed partial class HostForm
             int right = r.Right - D(12);
             foreach (Item it in _items) if (it.A == a && (it.What == "open" || it.What == "hide")) right = Math.Min(right, it.R.X - D(8));
 
-            string tag = a.Manual && a.Windows.Count == 0 ? null : a.Exhausted ? L.T("用完了") : a.Hurry ? L.T("快清零，赶紧用") : null;
+            string tag = a.Stale ? L.T("旧数，没读到") : a.Manual && a.Windows.Count == 0 ? null : a.Exhausted ? L.T("用完了") : a.Hurry ? L.T("快清零，赶紧用") : null;
             if (tag != null)
             {
                 int tw = TextRenderer.MeasureText(tag, small).Width + D(14);
                 var tr = new Rectangle(right - tw, top + D(3), tw, D(20));
+                if (a.Stale) tone = Quota.Hurry;
                 using (GraphicsPath gp = Theme.Round(tr, D(10)))
                 using (var br = new SolidBrush(Color.FromArgb(a.Exhausted ? 30 : 40, tone)))
                     g.FillPath(br, gp);
@@ -966,13 +1028,18 @@ internal sealed partial class HostForm
             {
                 if (w.Used < 0) continue;
                 Theme.Text(g, w.DisplayLabel, Font, Theme.Dim, new RectangleF(lx, y, lw - D(6), RowH), StringAlignment.Near);
-                bool full = w.Used >= 98;
-                Color wc = w.Minor && !full && w.Used < Quota.LowAt ? Theme.Dim : QuotaStrip.ToneOf(a, w);
+                bool full = w.Used >= 98, lapsed = QuotaAccount.Lapsed(w), old = a.Stale || lapsed;
+                Color wc = old || w.Minor && !full && w.Used < Quota.LowAt ? Theme.Dim : QuotaStrip.ToneOf(a, w);
                 float sw = D(3);
-                QuotaStrip.Arc(g, new RectangleF(cx + sw / 2, y + (RowH - D(20)) / 2f + sw / 2, D(20) - sw, D(20) - sw), sw, full ? 0 : w.Left, wc);
-                string s = full ? L.T("用完") : L.F("剩 {0}%", (int)Math.Round(w.Left));
-                if (w.ResetsAt > 0) s += " · " + L.F("{0} 重置（{1}后）", Quota.At(w.ResetsAt), Quota.Until(w.ResetsAt));
-                Theme.Text(g, s, Font, w.Used >= Quota.LowAt ? Quota.Spent : Theme.Ink, new RectangleF(tx, y, r.Right - D(12) - tx, RowH), StringAlignment.Near);
+                QuotaStrip.Arc(g, new RectangleF(cx + sw / 2, y + (RowH - D(20)) / 2f + sw / 2, D(20) - sw, D(20) - sw), sw, lapsed || full ? 0 : w.Left, wc);
+                string s;
+                if (lapsed) s = L.F("{0} 已经重置过，这个数作废", Quota.At(w.ResetsAt));
+                else
+                {
+                    s = full ? L.T("用完") : L.F("剩 {0}%", (int)Math.Round(w.Left));
+                    if (w.ResetsAt > 0) s += " · " + L.F("{0} 重置（{1}后）", Quota.At(w.ResetsAt), Quota.Until(w.ResetsAt));
+                }
+                Theme.Text(g, s, Font, old ? Theme.Dim : w.Used >= Quota.LowAt ? Quota.Spent : Theme.Ink, new RectangleF(tx, y, r.Right - D(12) - tx, RowH), StringAlignment.Near);
                 y += RowH;
             }
             if (a.Balance >= 0)
